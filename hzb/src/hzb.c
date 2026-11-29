@@ -1,12 +1,18 @@
-
-/* hzb: hierarchical depth buffer, build pyramid and query visibility. */
+/* hzb: hierarchical depth buffer, build pyramid and query visibility.
+ *
+ * Convention: standard depth (smaller = nearer), matching glDepthFunc(GL_LESS).
+ * Each coarser level keeps the MAXIMUM depth of the samples it covers: the
+ * farthest surface in that region.  An occluder whose near face is farther than
+ * that max is behind everything in the region, so it is safely culled.  A MIN
+ * pyramid here would cull occluders that are actually in front of the nearest
+ * sample, which drops visible geometry. */
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 
 #define MAXDIM 256
 
-/* build a min-depth pyramid: each level takes the minimum of 2x2 children */
+/* build a max-depth pyramid: each level takes the maximum of 2x2 children */
 static int hzb_build(const float* src, int w, int h, float* levels, int* offsets, int max_levels) {
     if (!src || !levels || !offsets) return -1;
     if (w <= 0 || h <= 0 || w > MAXDIM || h > MAXDIM) return -2;
@@ -24,13 +30,13 @@ static int hzb_build(const float* src, int w, int h, float* levels, int* offsets
         float* cur = levels + offsets[n];
         for (int y = 0; y < nh; y++) {
             for (int x = 0; x < nw; x++) {
-                float m = 1e30f;
+                float m = -1e30f;
                 for (int dy = 0; dy < 2; dy++) {
                     for (int dx = 0; dx < 2; dx++) {
                         int sx = x * 2 + dx, sy = y * 2 + dy;
                         if (sx < cw && sy < ch) {
                             float v = prev[sy * cw + sx];
-                            if (v < m) m = v;
+                            if (v > m) m = v;
                         }
                     }
                 }
@@ -42,8 +48,10 @@ static int hzb_build(const float* src, int w, int h, float* levels, int* offsets
     return n;
 }
 
-/* conservative occlusion test: box is visible if any part is closer than the
-   coarsest level's depth at its screen rect */
+/* conservative occlusion test: a box is visible if any part of it is nearer
+   than the depth stored for every texel its screen rect covers.  Walk the
+   whole rect at the coarsest level, not just one texel: the rect may span
+   several texels, and the far texel does not bound the others. */
 static int box_visible(const float* levels, int* offsets, int levels_n,
                        int w, int h, float min_depth,
                        int x0, int y0, int x1, int y1) {
@@ -60,11 +68,18 @@ static int box_visible(const float* levels, int* offsets, int levels_n,
     const float* lv = levels + offsets[lvl];
     int nw = w >> lvl; if (nw < 1) nw = 1;
     int nh = h >> lvl; if (nh < 1) nh = 1;
-    int tx = x0 >> lvl, ty = y0 >> lvl;
-    if (tx >= nw) tx = nw - 1;
-    if (ty >= nh) ty = nh - 1;
-    float d = lv[ty * nw + tx];
-    return (min_depth <= d) ? 1 : 0;
+    int tx0 = x0 >> lvl, ty0 = y0 >> lvl;
+    int tx1 = x1 >> lvl, ty1 = y1 >> lvl;
+    if (tx0 >= nw) tx0 = nw - 1;
+    if (ty0 >= nh) ty0 = nh - 1;
+    if (tx1 >= nw) tx1 = nw - 1;
+    if (ty1 >= nh) ty1 = nh - 1;
+    if (tx0 > tx1 || ty0 > ty1) return 1;
+    /* occluded only if the box is behind the stored depth over the whole rect */
+    for (int ty = ty0; ty <= ty1; ty++)
+        for (int tx = tx0; tx <= tx1; tx++)
+            if (min_depth <= lv[ty * nw + tx]) return 1;
+    return 0;
 }
 
 static int failures = 0;
@@ -84,16 +99,32 @@ int main(void) {
     check("build_levels", n > 1);
     check("level0_is_source", levels[offsets[0]] == 0.25f);
 
-    /* the minimum must propagate up */
+    /* the maximum must propagate up: the far surface bounds every ancestor */
     float top = levels[offsets[n - 1]];
-    check("min_propagates", fabsf(top - 0.25f) < 1e-6f);
+    check("max_propagates", fabsf(top - 1.0f) < 1e-6f);
 
-    /* anything strictly closer than the min is visible, anything farther is not */
+    /* anything strictly nearer than the max is visible, anything farther is not */
     check("closer_visible", box_visible(levels, offsets, n, 8, 8, 0.1f, 0, 0, 3, 3) == 1);
     check("farther_occluded", box_visible(levels, offsets, n, 8, 8, 2.0f, 0, 0, 3, 3) == 0);
 
-    /* every texel covered: a box at the min depth is still visible (<=) */
-    check("equal_depth_visible", box_visible(levels, offsets, n, 8, 8, 0.25f, 0, 0, 3, 3) == 1);
+    /* every texel covered: a box at the max depth is still visible (<=) */
+    check("equal_depth_visible", box_visible(levels, offsets, n, 8, 8, 1.0f, 0, 0, 3, 3) == 1);
+
+    /* regression: box in front of the near sample but covering a far one.
+       Tile {0.25..1.0}: a min pyramid stored 0.25 here and culled the box at
+       0.5, although column (3,3) is at depth 1.0 behind it. */
+    check("near_sample_does_not_cull", box_visible(levels, offsets, n, 8, 8, 0.5f, 0, 0, 3, 3) == 1);
+
+    /* regression: the rect must be tested over all its texels, not one.
+       Left half of the buffer is near (0.25), right half far (1.0).  A box at
+       0.5 across the whole screen is visible on the right; sampling only the
+       lower-left texel (0.25) would wrongly report it occluded. */
+    float src2[8 * 8];
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            src2[y * 8 + x] = (x < 4) ? 0.25f : 1.0f;
+    int n2 = hzb_build(src2, 8, 8, levels, offsets, 16);
+    check("rect_spans_texels", box_visible(levels, offsets, n2, 8, 8, 0.5f, 0, 0, 7, 7) == 1);
 
     check("bad_dims", hzb_build(src, 0, 8, levels, offsets, 16) == -2);
     check("bad_visible", box_visible(NULL, offsets, n, 8, 8, 1.0f, 0, 0, 3, 3) == -1);
